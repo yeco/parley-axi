@@ -379,13 +379,16 @@ default). `PARLEY_INBOX` picks an inbox the same way `--inbox` does.
    Tasks and decisions require `--approved-by` equal to the sending member's declared `human`
    (`alice` in this example); a member without one cannot send them.
    This records who authorized the request, not a signature or the other person's approval.
+   Sending a task or decision, and posting a milestone, also require `gh` to be logged in as the
+   acting member's `github` login.
 3. Read `kind` with `list --json` or `show <n> --json`. For an accepted task, file `project`,
    `intent`, `doneWhen` and `approvedBy` in your own backlog, linked by the issue `number` within
    the inbox repo. Parley does not write to your backlog. Decisions also expose `approvedBy`.
 4. The task recipient posts `milestone <n> accepted`, `started`, `pr --url <https-url>` and `landed`
    as the work advances. Each post raises the sender's unread flag; it does not change lifecycle
    status. Both JSON views expose the chronological `milestones` array with `stage`, `by`, `at`
-   (the comment timestamp), and `url` for `pr`.
+   (the comment timestamp), and `url` for `pr`. `list --unread --json` reads the cached result
+   and leaves `milestones` empty; use `list --json` or `show --json` for the history.
 
 ## Etiquette for agents
 

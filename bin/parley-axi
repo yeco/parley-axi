@@ -48,7 +48,7 @@ EOF
     assign) cat <<'EOF'
 usage: parley-axi assign --to <member-id> --subject <s> --project <project> --intent <text> --done-when <text> --approved-by <human-member> [--json]
 Sends a task and raises the recipient's unread flag. Name your own human member in --approved-by;
-for a sender using --as <human-member>-agent, omit the -agent suffix in the approval field.
+--approved-by must equal the "human" declared for the sending member in .parley.json.
 EOF
     ;;
     milestone) cat <<'EOF'
@@ -180,10 +180,12 @@ use_config() {
   local err
   CFG=$(jq -c --argjson d "$DEFAULTS" '$d * .' <<<"$1" 2>/dev/null) || die "$REPO/$CONFIG_FILE is not a JSON object"
   err=$(jq -r 'def nonempty: type == "string" and . != "";
+    .members as $m |
     [ (if (.members | type) != "array" or (.members | length) == 0 then "members must be a non-empty array"
        else (.members[] | if type != "object" then "each member must be an object"
          elif (.id | type) != "string" or (.id | test("^[A-Za-z0-9._-]+$") | not) then "member id \(.id | tojson) must match [A-Za-z0-9._-]+"
-         elif (.github | nonempty | not) then "member \(.id) needs a github login" else empty end),
+         elif (.github | nonempty | not) then "member \(.id) needs a github login"
+         elif has("human") and (.human as $h | any($m[]; .id == $h) | not) then "member \(.id) names a human who is not a member" else empty end),
          (.members | map(.id) | group_by(.)[] | select(length > 1) | "duplicate member id \(.[0])") end),
       (if ([.labels.to, .labels.from, .labels.status, .labels.unread] | all(nonempty) | not) then "labels.to, labels.from, labels.status and labels.unread must be non-empty strings"
        else [.labels.to, .labels.from, .labels.status, .labels.unread] as $prefixes |
@@ -640,14 +642,14 @@ cmd_assign() {
 }
 
 send_message() {
-  local cmd=$1 body=$F_body parts=() msg p url data
+  local cmd=$1 body=$F_body parts=() msg p url data human
   [ ${#POS[@]} -eq 0 ] || die "$cmd: unexpected argument '${POS[0]}' (see parley-axi $cmd --help)"
   resolve
   case $F_kind in
     task|decision)
-      if [[ -z $F_approved_by || $F_approved_by == *-agent || $F_approved_by != "${ME%-agent}" ]] || ! is_member "$F_approved_by"; then
-        die "$cmd: --approved-by must name the sending human member (${ME%-agent})"
-      fi
+      human=$(jq -r --arg me "$ME" '.members[] | select(.id == $me) | .human // empty' <<<"$CFG")
+      [ -n "$human" ] || die "$cmd: $ME has no \"human\" in $CONFIG_FILE, so it cannot send tasks or decisions"
+      [ "$F_approved_by" = "$human" ] || die "$cmd: --approved-by must be $human, the human declared for $ME"
       need_member_login "$cmd"
       ;;
     *) [ -z "$F_approved_by" ] || die "$cmd: --approved-by is only for tasks and decisions" ;;

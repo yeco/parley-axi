@@ -67,6 +67,7 @@ bad_config "no members" '{"members":[]}' "members must be a non-empty array"
 bad_config "bad member id" '{"members":[{"id":"a b","github":"x"}]}' "must match"
 bad_config "duplicate ids" '{"members":[{"id":"a","github":"x"},{"id":"a","github":"y"}]}' "duplicate member id a"
 bad_config "missing github" '{"members":[{"id":"a"}]}' "needs a github login"
+bad_config "unknown human" '{"members":[{"id":"a","github":"x","human":"zed"}]}' "names a human who is not a member"
 bad_config "empty prefix" '{"members":[{"id":"a","github":"x"}],"labels":{"to":""}}' "non-empty strings"
 bad_config "same prefixes" '{"members":[{"id":"a","github":"x"}],"labels":{"to":"x:","from":"x:"}}' "must differ"
 bad_config "missing status" '{"members":[{"id":"a","github":"x"}],"labels":{"statuses":{"done":""}}}' "needs open, acknowledged"
@@ -151,7 +152,7 @@ run send --to bob --subject Question --kind typo
 expect "send rejects unknown kinds" '[[ $rc != 0 && $out == *"--kind"* ]]' "$out"
 
 # --- assignments and decisions
-jq '.members += [{id:"alice-agent",github:"alice-gh"}]' "$team.parley.json" > "$tmp/members.json"
+jq '.members |= map(if .id == "alice" or .id == "bob" then . + {human: .id} else . end) | .members += [{id:"alice-agent",github:"alice-gh",human:"alice"},{id:"jarvis",github:"alice-gh"}]' "$team.parley.json" > "$tmp/members.json"
 mv "$tmp/members.json" "$team.parley.json"
 STUB_SAVE_ISSUE=1 run assign --as alice-agent --to bob --subject Build --project tools --intent 'Keep "quotes" and -->' --done-when 'Checks pass' --approved-by alice
 expect "assign sends a typed task as the agent" '[[ $rc == 0 ]] && logged "--label from:alice-agent" && logged "--label unread:bob"' "$out"
@@ -182,6 +183,8 @@ run show --as alice-agent 42 --json
 expect "show provides milestones separately from raw comments" '[[ $rc == 0 ]] && jq -e '\''.number == 42 and .from == "alice-agent" and .milestones[0].by == "bob" and .milestones[-1].stage == "landed" and (.comments | length) == 5'\'' <<<"$out" >/dev/null' "$out"
 reset; run assign --as alice-agent --to bob --subject Build --project tools --intent Build --done-when Done --approved-by bob
 expect "an agent cannot name the other member as approver" '[[ $rc != 0 && $out == *"--approved-by"* ]] && ! logged "issue create"' "$out"
+reset; run assign --as jarvis --to bob --subject Build --project tools --intent Build --done-when Done --approved-by jarvis
+expect "an agent without a declared human cannot approve itself" '[[ $rc != 0 && $out == *"no \"human\""* ]] && ! logged "issue create"' "$out"
 reset; run send --as bob --kind decision --to alice --subject Choose --approved-by bob
 expect "a different GitHub login cannot send as the approving member" '[[ $rc != 0 && $out == *"logged in as bob-gh"* ]] && ! logged "issue create"' "$out"
 run assign --to bob --subject Build --project tools --intent Build --approved-by alice
@@ -194,7 +197,7 @@ run list --as bob --json
 expect "decision metadata includes the approving human" '[[ $rc == 0 ]] && jq -e '\''.[0] | .kind == "decision" and .approvedBy == "alice"'\'' <<<"$out" >/dev/null' "$out"
 STUB_LOGIN=bob-gh run milestone --as bob 42 started
 expect "milestones apply only to tasks" '[[ $rc != 0 && $out == *"not a task"* ]]' "$out"
-jq 'del(.members[2])' "$team.parley.json" > "$tmp/members.json"
+jq 'del(.members[2], .members[3])' "$team.parley.json" > "$tmp/members.json"
 mv "$tmp/members.json" "$team.parley.json"
 
 # --- multiple inboxes

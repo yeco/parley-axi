@@ -39,9 +39,22 @@ EOF
     ;;
     inboxes) echo "usage: parley-axi inboxes [--json]   Lists the configured inboxes: name repo member (* marks the default)." ;;
     send) cat <<'EOF'
-usage: parley-axi send --to <member-id> --subject <s> [--body <text>|--body-file <file|->] [--link <url>]... [--due YYYY-MM-DD] [--json]
+usage: parley-axi send --to <member-id> --subject <s> [--kind note|ask|decision] [--approved-by <human-member>] [--body <text>|--body-file <file|->] [--link <url>]... [--due YYYY-MM-DD] [--json]
 Creates one issue labelled with to, from, open-status and unread:<to>, the recipient's mailbox flag.
-Body text comes first, then links and due date.
+Kind defaults to note. Use ask when you need an answer or decision when a human needs to decide.
+A decision requires --approved-by naming the sending human member. Use assign to send a task.
+EOF
+    ;;
+    assign) cat <<'EOF'
+usage: parley-axi assign --to <member-id> --subject <s> --project <project> --intent <text> --done-when <text> --approved-by <human-member> [--json]
+Sends a task and raises the recipient's unread flag. Name your own human member in --approved-by;
+--approved-by must equal the "human" declared for the sending member in .parley.json.
+EOF
+    ;;
+    milestone) cat <<'EOF'
+usage: parley-axi milestone <n> <accepted|started|pr|landed> [--url <https-url>]
+Task recipient only. Posts progress and raises the sender's unread flag, without changing message status.
+The pr stage requires --url. Read the history with show --json or list --json.
 EOF
     ;;
     list) cat <<'EOF'
@@ -50,10 +63,11 @@ Default: open messages addressed to you. --sent: messages you sent. --all: inclu
 --unread: cached unread from the latest sync/show, including sent and closed threads; does not mark read.
 Unread for you means your unread:<you> flag is up, or your local receipts miss other-party activity.
 Run sync to refresh unread before listing; unread listing itself makes no GitHub calls.
-send, reply and status transitions raise the other party's flag; edits do not.
+send, assign, reply, milestone and status transitions raise the other party's flag; edits do not.
 Unread labels in list/show tell the sender who has not read the latest activity.
 Lines: #number from:<who> <status> <age> "subject" url   (--sent shows to:<who>)
---json: [{number,subject,from,to,status,unread,unreadFrom,state,comments,createdAt,updatedAt,url}], newest update first.
+--json: [{number,subject,from,to,kind,status,unread,unreadFrom,state,comments,createdAt,updatedAt,url}], newest update first.
+Tasks add project, intent, doneWhen, approvedBy and milestones. Decisions add approvedBy.
 status is the lifecycle state (open, acknowledged, done, declined), or none/conflict/unknown when the labels are broken.
 EOF
     ;;
@@ -94,10 +108,12 @@ commands:
   init      write a starter .parley.json to an inbox repo and create its labels
   setup     add an inbox to the local config
   inboxes   list configured inboxes
-  send      send a message
+  send      send a note, ask or decision
+  assign    send a task
   list      list messages to you (or --sent)
   show      read one message
   reply     comment on a message
+  milestone post task progress to the sender
   ack       acknowledge a message sent to you
   done      sender or recipient: close a message when nothing actionable is left
   decline   decline a message and close it
@@ -141,7 +157,7 @@ parse() {
 }
 F_inbox="" F_as="" F_repo="" F_name="" F_to="" F_subject="" F_body="" F_body_file="" F_due=""
 F_json="" F_all="" F_sent="" F_unread="" F_direct="" F_default="" F_verify="" F_no_commit="" F_commit=""
-F_every="5m" F_notify=""
+F_every="5m" F_notify="" F_kind=note F_project="" F_intent="" F_done_when="" F_approved_by=""
 F_link=() F_member=()
 
 require_gh() {
@@ -164,10 +180,12 @@ use_config() {
   local err
   CFG=$(jq -c --argjson d "$DEFAULTS" '$d * .' <<<"$1" 2>/dev/null) || die "$REPO/$CONFIG_FILE is not a JSON object"
   err=$(jq -r 'def nonempty: type == "string" and . != "";
+    .members as $m |
     [ (if (.members | type) != "array" or (.members | length) == 0 then "members must be a non-empty array"
        else (.members[] | if type != "object" then "each member must be an object"
          elif (.id | type) != "string" or (.id | test("^[A-Za-z0-9._-]+$") | not) then "member id \(.id | tojson) must match [A-Za-z0-9._-]+"
-         elif (.github | nonempty | not) then "member \(.id) needs a github login" else empty end),
+         elif (.github | nonempty | not) then "member \(.id) needs a github login"
+         elif has("human") and (.human as $h | any($m[]; .id == $h) | not) then "member \(.id) names a human who is not a member" else empty end),
          (.members | map(.id) | group_by(.)[] | select(length > 1) | "duplicate member id \(.[0])") end),
       (if ([.labels.to, .labels.from, .labels.status, .labels.unread] | all(nonempty) | not) then "labels.to, labels.from, labels.status and labels.unread must be non-empty strings"
        else [.labels.to, .labels.from, .labels.status, .labels.unread] as $prefixes |
@@ -183,6 +201,13 @@ use_config() {
 
 is_member() { jq -e --arg id "$1" 'any(.members[]; .id == $id)' <<<"$CFG" >/dev/null; }
 member_ids() { jq -r '[.members[].id] | join(", ")' <<<"$CFG"; }
+
+need_member_login() {
+  local login expected
+  login=$(gh api user --jq .login) || die "$1: could not verify the GitHub login"
+  expected=$(jq -r --arg me "$ME" '.members[] | select(.id == $me) | .github | ascii_downcase' <<<"$CFG")
+  [ "$(tr '[:upper:]' '[:lower:]' <<<"$login")" = "$expected" ] || die "$1: gh must be logged in as $expected for $ME"
+}
 
 # labels_tsv: initial routing/status labels, as name<TAB>color<TAB>description.
 labels_tsv() {
@@ -212,16 +237,17 @@ resolve() {
 }
 
 
-# load <n>: sets STATE and LABELS (one per line) and checks it is a parley message.
+# load <n>: sets STATE, BODY_HEAD (first line) and LABELS (one per line), and checks it is a parley message.
 load() {
   [[ $1 =~ ^[0-9]+$ ]] || die "message number must be numeric, got '$1'"
   local out
-  out=$(gh issue view "$1" -R "$REPO" --json state,labels --jq '.state, .labels[].name' 2>&1) || case $out in
+  out=$(gh issue view "$1" -R "$REPO" --json state,body,labels --jq '.state, ((.body // "") | split("\n")[0]), .labels[].name' 2>&1) || case $out in
     *"Could not resolve"*|*"not found"*) die "no message #$1 in $REPO" ;;
     *) die "gh failed reading #$1: $out" ;;
   esac
   STATE=$(head -n 1 <<<"$out")
-  LABELS=$(tail -n +2 <<<"$out")
+  BODY_HEAD=$(head -n 2 <<<"$out" | tail -n 1)
+  LABELS=$(tail -n +3 <<<"$out")
   [ -n "$(label_val "$P_FROM")" ] || die "#$1 is not a parley message (no $P_FROM label)"
 }
 
@@ -288,7 +314,28 @@ set_status() {
 
 # JQ_NORM: turns a REST issue into a message. status is the lifecycle state, or none/conflict/unknown when the labels are broken.
 # shellcheck disable=SC2016 # jq variables
-JQ_NORM='def version: {updatedAt, subject, from, to, status, state, comments, body};
+JQ_NORM='def record($tag):
+    (split("\n")[0] // "") as $line | "<!-- parley-\($tag) " as $prefix |
+    if ($line | startswith($prefix) and endswith(" -->")) then
+      (try ($line | ltrimstr($prefix) | rtrimstr(" -->") | fromjson) catch null) |
+      select(type == "object" and .v == 1)
+    else empty end;
+  def nonblank: type == "string" and test("\\S");
+  def metadata:
+    ([.body // "" | record("message")][0] // {}) |
+    if .kind == "task" and ([.project, .intent, .doneWhen, .approvedBy] | all(nonblank)) then
+      {kind, project, intent, doneWhen, approvedBy, milestones: []}
+    elif .kind == "decision" and (.approvedBy | nonblank) then {kind, approvedBy}
+    elif .kind == "ask" then {kind}
+    else {kind: "note"} end;
+  def pr_url: type == "string" and test("^https://[^/\\s]+/[^\\s]+$");
+  def milestones($to; $login):
+    [.comments[] | select($login != "" and ((.author.login // "") | ascii_downcase) == $login) |
+      .createdAt as $at | .body | record("milestone") | select(.by == $to) |
+      if .stage == "pr" and (.url | pr_url) then {stage, by, at: $at, url}
+      elif .stage == "accepted" or .stage == "started" or .stage == "landed" then {stage, by, at: $at}
+      else empty end];
+  def version: {updatedAt, subject, from, to, status, state, comments, body};
   def newer($old): $old == null or .updatedAt > $old.updatedAt or
     (.updatedAt == $old.updatedAt and version != ($old | version));
   def party($me): .from != null and .to != null and (.to == $me or .from == $me);
@@ -296,7 +343,7 @@ JQ_NORM='def version: {updatedAt, subject, from, to, status, state, comments, bo
   def norm($l): ($l.statuses | to_entries | map({key: .value, value: .key}) | from_entries) as $roles |
     {number, subject: .title, body, from: (lab($l.from) | first), to: (lab($l.to) | first),
      status: (lab($l.status) | if length == 1 then ($roles[.[0]] // "unknown") elif length == 0 then "none" else "conflict" end),
-     unread: lab($l.unread), unreadFrom: (if (lab($l.from) | first) == $me then (lab($l.to) | first) else (lab($l.from) | first) end), state, comments, createdAt: .created_at, updatedAt: .updated_at, url: .html_url};'
+     unread: lab($l.unread), unreadFrom: (if (lab($l.from) | first) == $me then (lab($l.to) | first) else (lab($l.from) | first) end), state, comments, createdAt: .created_at, updatedAt: .updated_at, url: .html_url} + metadata;'
 
 # fetch_issues <label> <open|closed|all> [since]: every matching message, all pages, oldest update first, as one JSON array.
 fetch_issues() {
@@ -409,7 +456,11 @@ thread_message() {
   jq -c --arg me "$ME" --slurpfile cfg <(printf '%s\n' "$CFG") "$JQ_NORM
     . as \$thread | .labels |= map(.name) | .comments = (.comments | length) |
     .created_at = .createdAt | .updated_at = .updatedAt | .html_url = .url | .state |= ascii_downcase |
-    norm(\$cfg[0].labels) + {activity: \$thread.activity}"
+    norm(\$cfg[0].labels) + {activity: \$thread.activity} |
+    if .kind == \"task\" then .to as \$to |
+      ([\$cfg[0].members[] | select(.id == \$to) | .github | ascii_downcase][0] // \"\") as \$login |
+      .milestones = (\$thread | milestones(\$to; \$login))
+    else . end"
 }
 
 # lower_unread <message>: show's last step. Lowers your own flag only when the refetched thread holds no
@@ -568,14 +619,44 @@ cmd_inboxes() {
   jq -r '.default as $d | .inboxes | to_entries[] | "\(.key)\(if .key == $d then "*" else "" end) \(.value.repo) \(.value.member)"' "$CONF"
 }
 
+# record_block <tag> <compact JSON>: keep field text from terminating the HTML comment.
+record_block() {
+  local safe
+  safe=$(jq -Rr 'gsub("--"; "\\u002d\\u002d")' <<<"$2")
+  printf '<!-- parley-%s %s -->' "$1" "$safe"
+}
+
 cmd_send() {
-  parse send "--to --subject --body --body-file --link --due --json" "$@"
-  [ ${#POS[@]} -eq 0 ] || die "send: unexpected argument '${POS[0]}' (see parley-axi send --help)"
-  local body=$F_body parts=() msg="" p url
+  parse send "--to --subject --body --body-file --link --due --kind --approved-by --json" "$@"
+  case $F_kind in note|ask|decision) ;; *) die "send: --kind must be note, ask or decision (use assign for a task)" ;; esac
+  send_message send
+}
+
+cmd_assign() {
+  parse assign "--to --subject --project --intent --done-when --approved-by --json" "$@"
+  F_kind=task
+  [[ $F_project =~ [^[:space:]] && $F_intent =~ [^[:space:]] && $F_done_when =~ [^[:space:]] ]] ||
+    die "assign: --project, --intent and --done-when are required"
+  F_body=$(printf 'Project: %s\n\nIntent: %s\n\nDone when: %s' "$F_project" "$F_intent" "$F_done_when")
+  send_message assign
+}
+
+send_message() {
+  local cmd=$1 body=$F_body parts=() msg p url data human
+  [ ${#POS[@]} -eq 0 ] || die "$cmd: unexpected argument '${POS[0]}' (see parley-axi $cmd --help)"
   resolve
-  [ -n "$F_to" ] || die "send: --to is required (members: $(member_ids))"
-  is_member "$F_to" || die "send: '$F_to' is not a member of $REPO (members: $(member_ids))"
-  [ -n "$F_subject" ] || die "send: --subject is required"
+  case $F_kind in
+    task|decision)
+      human=$(jq -r --arg me "$ME" '.members[] | select(.id == $me) | .human // empty' <<<"$CFG")
+      [ -n "$human" ] || die "$cmd: $ME has no \"human\" in $CONFIG_FILE, so it cannot send tasks or decisions"
+      [ "$F_approved_by" = "$human" ] || die "$cmd: --approved-by must be $human, the human declared for $ME"
+      need_member_login "$cmd"
+      ;;
+    *) [ -z "$F_approved_by" ] || die "$cmd: --approved-by is only for tasks and decisions" ;;
+  esac
+  [ -n "$F_to" ] || die "$cmd: --to is required (members: $(member_ids))"
+  is_member "$F_to" || die "$cmd: '$F_to' is not a member of $REPO (members: $(member_ids))"
+  [ -n "$F_subject" ] || die "$cmd: --subject is required"
   if [ -n "$F_body_file" ]; then
     [ -z "$body" ] || die "send: use --body or --body-file, not both"
     if [ "$F_body_file" = - ]; then body=$(cat); else
@@ -593,8 +674,14 @@ cmd_send() {
   if [ -n "$body" ]; then parts+=("$body"); fi
   if [ ${#F_link[@]} -gt 0 ]; then parts+=("Links:"$'\n'"$(printf -- '- %s\n' "${F_link[@]}")"); fi
   if [ -n "$F_due" ]; then parts+=("Due: $F_due"); fi
-  parts+=("<!-- parley-message {\"v\":1,\"from\":\"$ME\",\"to\":\"$F_to\"} -->")
-  for p in "${parts[@]}"; do msg+="${msg:+$'\n\n'}$p"; done
+  if [ -n "$F_approved_by" ]; then parts+=("Approved by: $F_approved_by"); fi
+  data=$(jq -nc --arg from "$ME" --arg to "$F_to" --arg kind "$F_kind" --arg approvedBy "$F_approved_by" \
+    --arg project "$F_project" --arg intent "$F_intent" --arg doneWhen "$F_done_when" '
+    {v:1, $from, $to, $kind} +
+    (if $approvedBy != "" then {$approvedBy} else {} end) +
+    (if $kind == "task" then {$project, $intent, $doneWhen} else {} end)')
+  msg=$(record_block message "$data")
+  for p in ${parts[@]+"${parts[@]}"}; do msg+=$'\n\n'"$p"; done
 
   local flag=()
   if [ "$F_to" != "$ME" ]; then ensure_unread_label "$F_to"; flag=(--label "$P_UNREAD$F_to"); fi
@@ -630,12 +717,36 @@ cmd_list() {
       || die "gh failed listing messages in $REPO"
   fi
   if [ -n "$F_sent" ]; then show=to; fi
-  if [ -n "$F_json" ]; then jq -c 'map(del(.body))' <<<"$out"; return; fi
+  if [ -n "$F_json" ]; then
+    if [ -z "$F_unread" ]; then out=$(list_milestones "$out"); fi
+    jq -c 'map(del(.body) | .kind //= "note")' <<<"$out"
+    return
+  fi
   out=$(jq -r --arg show "$show" '
     def age: if . < 60 then "\(.)s" elif . < 3600 then "\(./60|floor)m"
              elif . < 86400 then "\(./3600|floor)h" else "\(./86400|floor)d" end;
     .[] | "#\(.number) \($show):\(.[$show] // "-") \(.status) \((now - (.createdAt | fromdateiso8601)) | floor | age) \"\(.subject)\"\(if (.unread | length) > 0 then " unread:" + (.unread | join(",")) else "" end) \(.url)"' <<<"$out")
   echo "${out:-no messages}"
+}
+
+# REST lists comment counts, not bodies. Batch only the tasks that can have milestones.
+list_milestones() {
+  local numbers n updated threads thread records
+  numbers=$(jq -r '.[] | select(.kind == "task" and .comments > 0) | .number' <<<"$1") || return 1
+  if [ -z "$numbers" ]; then printf '%s\n' "$1"; return; fi
+  # shellcheck disable=SC2086 # issue numbers, no spaces
+  threads=$(fetch_threads $numbers) || return 1
+  records=$(for n in $numbers; do
+    updated=$(jq -r --argjson n "$n" '.[] | select(.number == $n) | .updatedAt' <<<"$1") || exit 1
+    thread=$(jq -ce --arg n "$n" --arg u "$updated" '.[$n] | select(. != null and .updatedAt >= $u)' \
+      <<<"$threads" || fetch_thread "$n") || exit 1
+    thread_message <<<"$thread" || exit 1
+  done) || return 1
+  jq -c --slurpfile threads <(printf '%s\n' "$records") '
+    ($threads | INDEX(.number)) as $details |
+    map($details[.number | tostring] as $thread |
+      if $thread.kind == "task" and $thread.from == .from and $thread.to == .to then
+        .milestones = $thread.milestones else . end)' <<<"$1"
 }
 
 cmd_show() {
@@ -644,16 +755,21 @@ cmd_show() {
   resolve
   load "${POS[0]}"
   need_party "${POS[0]}"
-  local out rendered
+  local out rendered message
   out=$(fetch_thread "${POS[0]}")
-  thread_message <<<"$out" | jq -e --arg me "$ME" "$JQ_NORM party(\$me)" >/dev/null || die "#${POS[0]} is not your message"
-  if [ -n "$F_json" ]; then rendered=$(jq -c 'del(.activity)' <<<"$out"); else
+  message=$(thread_message <<<"$out")
+  jq -e --arg me "$ME" "$JQ_NORM party(\$me)" <<<"$message" >/dev/null || die "#${POS[0]} is not your message"
+  if [ -n "$F_json" ]; then
+    rendered=$(jq -c --slurpfile m <(printf '%s\n' "$message") 'del(.activity) + ($m[0] | {from, to, kind} +
+      (if .kind == "task" then {project, intent, doneWhen, approvedBy, milestones}
+       elif .kind == "decision" then {approvedBy} else {} end))' <<<"$out")
+  else
   # Rendered here because gh's non-TTY --comments output drops the body.
-  rendered=$(jq -r --arg to "$P_TO" --arg from "$P_FROM" --arg st "$P_ST" --arg unread "$P_UNREAD" '
+  rendered=$(jq -r --arg kind "$(jq -r .kind <<<"$message")" --arg to "$P_TO" --arg from "$P_FROM" --arg st "$P_ST" --arg unread "$P_UNREAD" '
     def lab($p): [.labels[].name | select(startswith($p)) | ltrimstr($p)] | first // "-";
     def text: split("\n") | map(select(startswith("<!-- parley-") | not)) | join("\n") | sub("\\s+$"; "");
     "#\(.number) \(.title)",
-    "from:\(lab($from)) to:\(lab($to)) status:\(lab($st)) \(.state | ascii_downcase) \(.createdAt) \(.url)",
+    "from:\(lab($from)) to:\(lab($to)) status:\(lab($st))\(if $kind == "note" then "" else " kind:" + $kind end) \(.state | ascii_downcase) \(.createdAt) \(.url)",
     "unread: \([.labels[].name | select(startswith($unread)) | ltrimstr($unread)] | if length == 0 then "none" else join(", ") end)",
     "", (.body | text | select(. != "")),
     (.comments[] | "", "--- \(.author.login) \(.createdAt)", (.body | text))' <<<"$out")
@@ -672,20 +788,48 @@ cmd_show() {
 cmd_reply() {
   parse reply "" "$@"
   [ ${#POS[@]} -ge 2 ] || die "usage: parley-axi reply <n> <text>|-"
-  local n=${POS[0]} text="${POS[*]:1}" other
+  local n=${POS[0]} text="${POS[*]:1}"
   resolve
   load "$n"
   need_party "$n"
   if [ "$text" = - ]; then text=$(cat); fi
   [ -n "$text" ] || die "reply text is empty"
-  gh issue comment "$n" -R "$REPO" --body "$text" >/dev/null
+  comment_and_raise "$n" "$text" replied
+  echo "replied on #$n"
+}
+
+cmd_milestone() {
+  local F_url="" n stage data text
+  parse milestone "--url" "$@"
+  [ ${#POS[@]} -eq 2 ] || die "usage: parley-axi milestone <n> <accepted|started|pr|landed> [--url <https-url>]"
+  n=${POS[0]} stage=${POS[1]}
+  case $stage in
+    pr) jq -en --arg url "$F_url" "$JQ_NORM \$url | pr_url" >/dev/null ||
+          die "milestone pr: --url must be an HTTPS URL with a path" ;;
+    accepted|started|landed) [ -z "$F_url" ] || die "milestone: --url is only for the pr milestone" ;;
+    *) die "milestone: unknown stage '$stage' (see parley-axi milestone --help)" ;;
+  esac
+  resolve
+  load "$n"
+  need_recipient "$n"
+  jq -eR "$JQ_NORM {body: .} | metadata | .kind == \"task\"" <<<"$BODY_HEAD" >/dev/null || die "#$n is not a task"
+  need_member_login milestone
+  data=$(jq -nc --arg stage "$stage" --arg by "$ME" --arg url "$F_url" \
+    '{v:1, $stage, $by} + (if $url != "" then {$url} else {} end)')
+  text="$(record_block milestone "$data")"$'\n\n'"parley: $stage by $ME${F_url:+ ($F_url)}"
+  comment_and_raise "$n" "$text" "posted milestone"
+  echo "#$n milestone: $stage"
+}
+
+comment_and_raise() {
+  local n=$1 other
+  gh issue comment "$n" -R "$REPO" --body "$2" >/dev/null
   # The flag goes up after the comment, so a reader who lowers it has already seen the comment.
   other=$(other_party)
   if [ -n "$other" ]; then
     { ensure_unread_label "$other" && gh issue edit "$n" -R "$REPO" --add-label "$P_UNREAD$other" >/dev/null; } ||
-      die "replied on #$n, but raising $P_UNREAD$other failed: add it by hand so $other sees the reply"
+      die "$3 on #$n, but raising $P_UNREAD$other failed: add it by hand so $other sees the comment"
   fi
-  echo "replied on #$n"
 }
 
 # transition <ack|done|decline|reopen> <note>: one step of the message state machine (see README).
@@ -786,7 +930,7 @@ cmd_sync() {
             changes: (if $o == null then [] else
               [(if .comments > $o.comments then "+\(.comments - $o.comments) comment(s)" else empty end),
                (if .status != $o.status then "\($o.status) -> \(.status)" else empty end),
-               (if .state != $o.state then .state else empty end)] | if length == 0 then ["edited"] else . end end)} | del(.body)]}' \
+               (if .state != $o.state then .state else empty end)] | if length == 0 then ["edited"] else . end end)} | del(.body, .milestones)]}' \
     <<<"$issues" | state_write "$dir/pending.json"
   crashpoint emit
   if [ -n "$F_json" ]; then
@@ -953,6 +1097,6 @@ done
 [ $# -gt 0 ] || { help_for main; exit 0; }
 cmd=$1; shift
 case $cmd in
-  init|setup|inboxes|send|list|show|reply|ack|done|decline|reopen|sync|schedule) "cmd_$cmd" "$@" ;;
+  init|setup|inboxes|send|assign|list|show|reply|milestone|ack|done|decline|reopen|sync|schedule) "cmd_$cmd" "$@" ;;
   *) die "unknown command '$cmd' (see parley-axi --help)" ;;
 esac

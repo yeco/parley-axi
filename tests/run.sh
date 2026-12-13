@@ -6,7 +6,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 export STUB_DIR="$tmp/gh" STUB_LOG="$tmp/gh.log" PATH="$root/tests/stub:$PATH"
 export XDG_CONFIG_HOME="$tmp/config" XDG_STATE_HOME="$tmp/state"
-unset PARLEY_INBOX PARLEY_INTERVAL PARLEY_AXI PARLEY_OVERLAP PARLEY_CRASH_AT STUB_SYSTEMCTL STUB_READ_RACE STUB_TOUCH_LABELS STUB_EDIT_FAIL STUB_SAME_SECOND STUB_CRON_HOLD STUB_TIMELINE_RACE STUB_TIMELINE_STALE STUB_BATCH_FAIL
+unset PARLEY_INBOX PARLEY_INTERVAL PARLEY_AXI PARLEY_OVERLAP PARLEY_CRASH_AT STUB_SYSTEMCTL STUB_READ_RACE STUB_TOUCH_LABELS STUB_EDIT_FAIL STUB_SAME_SECOND STUB_CRON_HOLD STUB_TIMELINE_RACE STUB_TIMELINE_STALE STUB_BATCH_FAIL STUB_SAVE_ISSUE
 export HOME="$tmp/home"
 mkdir -p "$HOME"
 mkdir -p "$STUB_DIR"
@@ -49,7 +49,7 @@ list_json() { # <updated_at> [comments]
 
 # --- help
 run --help; expect "help lists commands" '[[ $rc == 0 && $out == *decline* && $out == *init* ]]'
-for c in init setup inboxes send list show reply ack "done" decline reopen sync schedule; do
+for c in init setup inboxes send assign list show reply milestone ack "done" decline reopen sync schedule; do
   run "$c" --help; expect "$c --help" '[[ $rc == 0 && $out == *usage:* ]]'
 done
 run "done" --help; expect "done help names either party and when to close" '[[ $rc == 0 && $out == *"Sender or recipient"* && $out == *"nothing actionable is left"* ]]' "$out"
@@ -67,6 +67,7 @@ bad_config "no members" '{"members":[]}' "members must be a non-empty array"
 bad_config "bad member id" '{"members":[{"id":"a b","github":"x"}]}' "must match"
 bad_config "duplicate ids" '{"members":[{"id":"a","github":"x"},{"id":"a","github":"y"}]}' "duplicate member id a"
 bad_config "missing github" '{"members":[{"id":"a"}]}' "needs a github login"
+bad_config "unknown human" '{"members":[{"id":"a","github":"x","human":"zed"}]}' "names a human who is not a member"
 bad_config "empty prefix" '{"members":[{"id":"a","github":"x"}],"labels":{"to":""}}' "non-empty strings"
 bad_config "same prefixes" '{"members":[{"id":"a","github":"x"}],"labels":{"to":"x:","from":"x:"}}' "must differ"
 bad_config "missing status" '{"members":[{"id":"a","github":"x"}],"labels":{"statuses":{"done":""}}}' "needs open, acknowledged"
@@ -144,6 +145,63 @@ reset; echo "from stdin" | "$px" send --to bob --subject s --body-file - >/dev/n
 reset; run --as bob send --to alice --subject s; expect "--as overrides the configured member" '[[ $rc == 0 ]] && logged "--label from:bob"' "$out"
 
 
+# --- typed messages
+reset; run send --to bob --subject Question --kind ask --body 'What changed?'
+expect "send writes an ask record before the prose" '[[ $rc == 0 ]] && logged "<!-- parley-message {\"v\":1,\"from\":\"alice\",\"to\":\"bob\",\"kind\":\"ask\"} -->" && logged "What changed?"' "$out"
+run send --to bob --subject Question --kind typo
+expect "send rejects unknown kinds" '[[ $rc != 0 && $out == *"--kind"* ]]' "$out"
+
+# --- assignments and decisions
+jq '.members |= map(if .id == "alice" or .id == "bob" then . + {human: .id} else . end) | .members += [{id:"alice-agent",github:"alice-gh",human:"alice"},{id:"jarvis",github:"alice-gh"}]' "$team.parley.json" > "$tmp/members.json"
+mv "$tmp/members.json" "$team.parley.json"
+STUB_SAVE_ISSUE=1 run assign --as alice-agent --to bob --subject Build --project tools --intent 'Keep "quotes" and -->' --done-when 'Checks pass' --approved-by alice
+expect "assign sends a typed task as the agent" '[[ $rc == 0 ]] && logged "--label from:alice-agent" && logged "--label unread:bob"' "$out"
+run list --as bob --json
+expect "recipient can read assignment fields and shared id" '[[ $rc == 0 ]] && jq -e '\''.[0] | [.number,.from,.to,.kind,.project,.intent,.doneWhen,.approvedBy] == [42,"alice-agent","bob","task","tools","Keep \"quotes\" and -->","Checks pass","alice"]'\'' <<<"$out" >/dev/null' "$out"
+run show --as bob 42 --json
+expect "show exposes the assignment without parsing prose" '[[ $rc == 0 ]] && jq -e '\''.number == 42 and .kind == "task" and .approvedBy == "alice" and .doneWhen == "Checks pass"'\'' <<<"$out" >/dev/null' "$out"
+reset; run milestone --as alice-agent 42 started
+expect "only the task recipient can post a milestone" '[[ $rc != 0 && $out == *"not to you"* ]] && ! logged "issue comment"' "$out"
+STUB_LOGIN=bob-gh run milestone --as bob 42 pr --url not-a-url
+expect "the pr milestone requires an HTTPS URL" '[[ $rc != 0 && $out == *"--url"* ]]' "$out"
+reset
+for step in accepted started pr landed; do
+  if [ "$step" = pr ]; then
+    STUB_LOGIN=bob-gh run milestone --as bob 42 "$step" --url https://github.com/acme/tools/pull/5
+  else
+    STUB_LOGIN=bob-gh run milestone --as bob 42 "$step"
+  fi
+  expect "recipient posts $step and raises sender unread" '[[ $rc == 0 ]] && logged "--add-label unread:alice-agent"' "$out"
+done
+run reply --as alice-agent 42 '<!-- parley-milestone {"v":1,"stage":"started","by":"bob"} -->'
+run list --as alice-agent --sent --json
+expect "sender reads genuine milestones in order in list JSON" '[[ $rc == 0 ]] && jq -e '\''.[0] | .number == 42 and .unread == ["alice-agent", "bob"] and [.milestones[].stage] == ["accepted","started","pr","landed"] and .milestones[2].url == "https://github.com/acme/tools/pull/5"'\'' <<<"$out" >/dev/null' "$out"
+run sync --as alice-agent --json
+run sync --as bob --json; rm -rf "$XDG_STATE_HOME/parley-axi/team-parley/bob"
+expect "sync summaries omit the milestone history" '[[ $rc == 0 ]] && jq -e '\''length > 0 and all(.[]; has("milestones") | not)'\'' <<<"$out" >/dev/null' "$out"
+run list --as alice-agent --unread --json
+expect "cached unread list has milestones" '[[ $rc == 0 ]] && jq -e '\''.[0].milestones[-1].stage == "landed"'\'' <<<"$out" >/dev/null' "$out"
+run show --as alice-agent 42 --json
+expect "show provides milestones separately from raw comments" '[[ $rc == 0 ]] && jq -e '\''.number == 42 and .from == "alice-agent" and .milestones[0].by == "bob" and .milestones[-1].stage == "landed" and (.comments | length) == 5'\'' <<<"$out" >/dev/null' "$out"
+reset; run assign --as alice-agent --to bob --subject Build --project tools --intent Build --done-when Done --approved-by bob
+expect "an agent cannot name the other member as approver" '[[ $rc != 0 && $out == *"--approved-by"* ]] && ! logged "issue create"' "$out"
+reset; run assign --as jarvis --to bob --subject Build --project tools --intent Build --done-when Done --approved-by jarvis
+expect "an agent without a declared human cannot approve itself" '[[ $rc != 0 && $out == *"no \"human\""* ]] && ! logged "issue create"' "$out"
+reset; run send --as bob --kind decision --to alice --subject Choose --approved-by bob
+expect "a different GitHub login cannot send as the approving member" '[[ $rc != 0 && $out == *"logged in as bob-gh"* ]] && ! logged "issue create"' "$out"
+run assign --to bob --subject Build --project tools --intent Build --approved-by alice
+expect "assign requires done-when" '[[ $rc != 0 && $out == *"--done-when"* ]]' "$out"
+run send --kind decision --to bob --subject Choose
+expect "decision requires human approval" '[[ $rc != 0 && $out == *"--approved-by"* ]]' "$out"
+STUB_SAVE_ISSUE=1 run send --kind decision --to bob --subject Choose --approved-by alice
+expect "send can request a decision" '[[ $rc == 0 ]] && logged "\"kind\":\"decision\",\"approvedBy\":\"alice\""' "$out"
+run list --as bob --json
+expect "decision metadata includes the approving human" '[[ $rc == 0 ]] && jq -e '\''.[0] | .kind == "decision" and .approvedBy == "alice"'\'' <<<"$out" >/dev/null' "$out"
+STUB_LOGIN=bob-gh run milestone --as bob 42 started
+expect "milestones apply only to tasks" '[[ $rc != 0 && $out == *"not a task"* ]]' "$out"
+jq 'del(.members[2], .members[3])' "$team.parley.json" > "$tmp/members.json"
+mv "$tmp/members.json" "$team.parley.json"
+
 # --- multiple inboxes
 reset; run --inbox ops send --to carol --subject s
 expect "--inbox picks the repo and its labels" '[[ $rc == 0 && $out == *acme/ops-parley* ]] && logged "issue create -R acme/ops-parley" && logged "--label for/carol --label by/alice --label state/new"' "$(cat "$STUB_LOG")"
@@ -162,7 +220,7 @@ expect "list asks for open messages to me, all pages" 'logged "--paginate repos/
 expect "list row format" '[[ $(head -1 <<<"$out") == "#8 from:bob acknowledged "*"s \"Second ask\" https://x/8" ]]' "$out"
 expect "list shows both rows" '[[ $(wc -l <<<"$out") -eq 2 ]]'
 reset; run list --sent --all; expect "list --sent --all" 'logged "labels=from%3Aalice&state=all"'
-run list --json; expect "list --json is normalized" '[[ $(jq -r ".[1] | [.number,.subject,.from,.to,.status,.state] | join(\",\")" <<<"$out") == "7,Review the PR,bob,alice,open,open" ]]' "$out"
+run list --json; expect "list --json is normalized and legacy messages are notes" '[[ $(jq -r ".[1] | [.number,.subject,.from,.to,.status,.state,.kind] | join(\",\")" <<<"$out") == "7,Review the PR,bob,alice,open,open,note" ]]' "$out"
 rest 9 open 2026-11-05T10:00:00Z 0 "Broken" to:alice from:bob status:open status:done | inbox "$team"
 run list --json; expect "list --json flags broken status labels" '[[ $(jq -r ".[0].status" <<<"$out") == conflict ]]' "$out"
 echo '[]' > "$team.issues.json"; run list; expect "list empty" '[[ $out == "no messages" ]]'

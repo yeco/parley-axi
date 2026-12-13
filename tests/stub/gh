@@ -117,7 +117,24 @@ case "$1 $2" in
   "label create") grep -qxF "$3" "$STUB_DIR/$slug.labels" 2>/dev/null || echo "$3" >> "$STUB_DIR/$slug.labels" ;;
   "pr list") jq -Rn '[inputs | {url: .}]' "$STUB_DIR/$slug.pr" 2>/dev/null | emit ;;
   "pr create") echo "https://github.com/$repo/pull/1" | tee "$STUB_DIR/$slug.pr" ;;
-  "issue create") echo "https://github.com/$repo/issues/42" ;;
+  "issue create")
+    url="https://github.com/$repo/issues/42"
+    if [ -n "${STUB_SAVE_ISSUE:-}" ]; then
+      title="" body="" labels='[]'
+      for ((i = 0; i < $#; i++)); do
+        case ${args[i]} in
+          --title) title=${args[i + 1]} ;;
+          --body) body=${args[i + 1]} ;;
+          --label) labels=$(jq -nc --argjson a "$labels" --arg name "${args[i + 1]}" '$a + [{$name}]') ;;
+        esac
+      done
+      jq -n --arg title "$title" --arg body "$body" --arg url "$url" --arg login "${STUB_LOGIN:-alice-gh}" --argjson labels "$labels" \
+        '{$title, $body, $url, number:42, state:"OPEN", $labels, author:{$login}, comments:[],
+          createdAt:"2026-11-05T10:00:00Z", updatedAt:"2026-11-05T10:00:00Z"}' > "$STUB_DIR/$slug.issue-42.json"
+      jq '[{number, title, body, html_url:.url, state:"open", labels, comments:0, created_at:.createdAt, updated_at:.updatedAt}]' \
+        "$STUB_DIR/$slug.issue-42.json" > "$STUB_DIR/$slug.issues.json"
+    fi
+    echo "$url" ;;
   "issue view")
     f="$STUB_DIR/$slug.issue-$3.json"
     [ -f "$f" ] || { echo "GraphQL: Could not resolve to an Issue with the number of $3." >&2; exit 1; }

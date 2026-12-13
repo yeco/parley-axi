@@ -177,6 +177,8 @@ run reply --as alice-agent 42 '<!-- parley-milestone {"v":1,"stage":"started","b
 run list --as alice-agent --sent --json
 expect "sender reads genuine milestones in order in list JSON" '[[ $rc == 0 ]] && jq -e '\''.[0] | .number == 42 and .unread == ["alice-agent", "bob"] and [.milestones[].stage] == ["accepted","started","pr","landed"] and .milestones[2].url == "https://github.com/acme/tools/pull/5"'\'' <<<"$out" >/dev/null' "$out"
 run sync --as alice-agent --json
+run sync --as bob --json; rm -rf "$XDG_STATE_HOME/parley-axi/team-parley/bob"
+expect "sync summaries omit the milestone history" '[[ $rc == 0 ]] && jq -e '\''length > 0 and all(.[]; has("milestones") | not)'\'' <<<"$out" >/dev/null' "$out"
 run list --as alice-agent --unread --json
 expect "cached unread list has milestones" '[[ $rc == 0 ]] && jq -e '\''.[0].milestones[-1].stage == "landed"'\'' <<<"$out" >/dev/null' "$out"
 run show --as alice-agent 42 --json

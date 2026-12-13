@@ -930,7 +930,7 @@ cmd_sync() {
             changes: (if $o == null then [] else
               [(if .comments > $o.comments then "+\(.comments - $o.comments) comment(s)" else empty end),
                (if .status != $o.status then "\($o.status) -> \(.status)" else empty end),
-               (if .state != $o.state then .state else empty end)] | if length == 0 then ["edited"] else . end end)} | del(.body)]}' \
+               (if .state != $o.state then .state else empty end)] | if length == 0 then ["edited"] else . end end)} | del(.body, .milestones)]}' \
     <<<"$issues" | state_write "$dir/pending.json"
   crashpoint emit
   if [ -n "$F_json" ]; then
